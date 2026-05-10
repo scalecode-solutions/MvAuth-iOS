@@ -82,6 +82,79 @@ public actor MvAuthClient {
         return try parseLoginResponse(response)
     }
 
+    /// Search for users by handle, email, display name, or any name field.
+    ///
+    /// Opens a fresh WebSocket, authenticates the session via `scheme:token`
+    /// using the provided access token, sends mvServer's `search` message,
+    /// returns the matched users.
+    ///
+    /// The match query goes through mvServer's fuzzy `ILIKE` matching against
+    /// `email`, `handle_lower`, `display_name`, `first_name`, `last_name`.
+    /// Self is excluded server-side. Limit defaults to 10; mvServer caps at 50.
+    public func searchUsers(
+        query: String,
+        accessToken: String,
+        limit: Int = 10
+    ) async throws -> [UserSummary] {
+        let session = WSSession(serverURL: serverURL, urlSession: self.session, timeout: requestTimeout)
+        try await session.connect()
+        defer { Task { await session.close() } }
+
+        // 1. handshake
+        _ = try await session.send([
+            "id": UUID().uuidString,
+            "hi": clientInfo.handshakeDict(sessionID: nil)
+        ])
+
+        // 2. token-based session login
+        let loginResp = try await session.send([
+            "id": UUID().uuidString,
+            "login": [
+                "scheme": "token",
+                "secret": accessToken
+            ]
+        ])
+        guard let code = loginResp["code"] as? Int, code == 200 else {
+            throw MvAuthError.serverError(
+                code: (loginResp["code"] as? Int) ?? 0,
+                text: loginResp["text"] as? String
+            )
+        }
+
+        // 3. search
+        let searchResp = try await session.send([
+            "id": UUID().uuidString,
+            "search": [
+                "query": query,
+                "limit": limit
+            ]
+        ])
+        guard let scode = searchResp["code"] as? Int, scode == 200 else {
+            throw MvAuthError.serverError(
+                code: (searchResp["code"] as? Int) ?? 0,
+                text: searchResp["text"] as? String
+            )
+        }
+        guard let params = searchResp["params"] as? [String: Any],
+              let usersRaw = params["users"] as? [[String: Any]]
+        else {
+            // No users field — treat as empty result (search returned nothing).
+            return []
+        }
+
+        return usersRaw.compactMap { dict -> UserSummary? in
+            guard let id = dict["id"] as? String ?? dict["user"] as? String else { return nil }
+            return UserSummary(
+                userID: id,
+                handle: dict["handle"] as? String,
+                displayName: dict["displayName"] as? String,
+                firstName: dict["firstName"] as? String,
+                lastName: dict["lastName"] as? String,
+                email: dict["email"] as? String
+            )
+        }
+    }
+
     /// Rotate an expiring access token. Returns a fresh `TokenSet`.
     /// Profile fields are *not* re-fetched; if you need them, call `login`
     /// again with the original credentials.

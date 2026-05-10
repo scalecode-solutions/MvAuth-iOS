@@ -80,3 +80,46 @@ public struct LoginResult: Sendable, Equatable {
         self.profile = profile
     }
 }
+
+/// Lightweight summary of a user returned by `searchUsers`.
+///
+/// Sent for picking a partner: a single match is auto-resolved to its UUID,
+/// multi-match prompts the user to disambiguate. The relay only ever sees
+/// `userID`; the rest is for UI labeling.
+public struct UserSummary: Codable, Sendable, Equatable, Identifiable {
+    public let userID: String
+    public let handle: String?
+    public let displayName: String?
+    public let firstName: String?
+    public let lastName: String?
+    public let email: String?
+
+    public var id: String { userID }
+
+    public init(
+        userID: String,
+        handle: String? = nil,
+        displayName: String? = nil,
+        firstName: String? = nil,
+        lastName: String? = nil,
+        email: String? = nil
+    ) {
+        self.userID = userID
+        self.handle = handle
+        self.displayName = displayName
+        self.firstName = firstName
+        self.lastName = lastName
+        self.email = email
+    }
+
+    /// A reasonable display string for UI: handle if present, else email,
+    /// else first+last, else the UUID.
+    public var bestLabel: String {
+        if let h = handle, !h.isEmpty { return "@\(h)" }
+        if let d = displayName, !d.isEmpty { return d }
+        let parts = [firstName, lastName].compactMap { $0 }.filter { !$0.isEmpty }
+        if !parts.isEmpty { return parts.joined(separator: " ") }
+        if let e = email, !e.isEmpty { return e }
+        return userID
+    }
+}
