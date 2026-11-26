@@ -21,14 +21,14 @@ import UIKit
 ///   deletes its push registration.
 ///
 /// On iOS, `identifierForVendor` is identical for every app signed by the
-/// same team — Clingy and every Lab app included. Sending it raw makes those
+/// same team, so every app the team ships shares it. Sending it raw makes those
 /// apps revoke each other's sessions. So by default the handshake sends
 /// `"<deviceID>:<appIdentifier>"`, which is stable per app per device and
 /// distinct between apps. Set `scopesDeviceIDToApp = false` only if the app
 /// is meant to share a server-side device identity with another app.
 public struct ClientInfo: Sendable, Equatable {
     public var protocolVersion: String   // mvServer wire-protocol version (currently "0.1.0")
-    public var userAgent: String         // e.g. "Clingy/1.4.2 iOS"
+    public var userAgent: String         // e.g. "MyApp/1.4.2 iOS"
     public var appBuild: String          // e.g. "127" (CFBundleVersion)
     public var language: String          // BCP-47 like "en"
     public var platform: String          // "ios", "ipados", "macos"

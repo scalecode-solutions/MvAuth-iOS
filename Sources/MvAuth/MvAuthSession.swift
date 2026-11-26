@@ -214,7 +214,7 @@ public final class MvAuthSession {
     /// first.
     ///
     /// - Parameter everywhere: also sign the account out on every other
-    ///   device and in every other app, Clingy included.
+    ///   device and in every other app on the account.
     /// - Returns: true if mvServer confirmed the logout.
     @discardableResult
     public func logout(everywhere: Bool = false) async -> Bool {

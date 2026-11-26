@@ -1,14 +1,23 @@
 import Foundation
+import Synchronization
 
 /// Internal: one mvServer `ctrl` reply, stripped of its envelope.
 ///
 /// mvServer answers every client message with `{"ctrl":{id,code,text,params,ts}}`
 /// (`wire/types_server.go` `MsgServerCtrl`). `params` is `{}` when absent.
-struct CtrlReply: @unchecked Sendable {
+///
+/// The reply crosses from the socket's read loop to whoever sent the
+/// message, so it holds `params` as JSON bytes (Sendable) and hands out a
+/// fresh dictionary on each read.
+struct CtrlReply: Sendable {
     let id: String
     let code: Int?
     let text: String?
-    let params: [String: Any]
+    let paramsJSON: Data
+
+    var params: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: paramsJSON)) as? [String: Any] ?? [:]
+    }
 }
 
 /// Internal: one short-lived WebSocket session used by `MvAuthClient`.
@@ -27,20 +36,22 @@ struct CtrlReply: @unchecked Sendable {
 ///   immediately with that same error.
 /// - Only `ctrl` frames are matched. Presence pushes, data frames, garbage
 ///   and replies to unknown ids are ignored.
-final class WSSession: @unchecked Sendable {
-    private struct Waiter {
+final class WSSession: Sendable {
+    private struct Waiter: Sendable {
         let continuation: CheckedContinuation<CtrlReply, Error>
         let timeoutTask: Task<Void, Never>
     }
 
+    private struct State {
+        var pending: [String: Waiter] = [:]
+        var terminalError: MvAuthError?
+        var readTask: Task<Void, Never>?
+        var started = false
+    }
+
     private let transport: WSTransport
     private let timeout: TimeInterval
-
-    private let lock = NSLock()
-    private var pending: [String: Waiter] = [:]
-    private var terminalError: MvAuthError?
-    private var readTask: Task<Void, Never>?
-    private var started = false
+    private let state = Mutex(State())
 
     init(transport: WSTransport, timeout: TimeInterval) {
         self.transport = transport
@@ -48,17 +59,19 @@ final class WSSession: @unchecked Sendable {
     }
 
     deinit {
-        readTask?.cancel()
+        state.withLock { $0.readTask }?.cancel()
     }
 
     /// Start the connection and the read loop. The first `send` is queued by
     /// the transport until the upgrade completes; an upgrade failure surfaces
     /// through the read loop (or the send) as `.connectionFailed`.
     func start() {
-        lock.lock()
-        guard !started else { lock.unlock(); return }
-        started = true
-        lock.unlock()
+        let first = state.withLock { state -> Bool in
+            guard !state.started else { return false }
+            state.started = true
+            return true
+        }
+        guard first else { return }
 
         transport.resume()
         let transport = self.transport
@@ -75,19 +88,17 @@ final class WSSession: @unchecked Sendable {
                 self.handleIncoming(text)
             }
         }
-        lock.lock()
-        readTask = task
-        lock.unlock()
+        state.withLock { $0.readTask = task }
     }
 
     /// Close the socket and fail anything still waiting. Idempotent.
     func close() {
         terminate(.connectionClosed(code: 1001, reason: "session closed"))
         transport.cancel()
-        lock.lock()
-        let task = readTask
-        readTask = nil
-        lock.unlock()
+        let task = state.withLock { state in
+            defer { state.readTask = nil }
+            return state.readTask
+        }
         task?.cancel()
     }
 
@@ -106,32 +117,27 @@ final class WSSession: @unchecked Sendable {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CtrlReply, Error>) in
-                lock.lock()
-                if let terminalError {
-                    lock.unlock()
-                    cont.resume(throwing: terminalError)
+                let refusal = state.withLock { state -> (any Error)? in
+                    if let terminalError = state.terminalError { return terminalError }
+                    // Checked under the lock: a cancellation that lands after this
+                    // check runs `onCancel`, which blocks on the lock and then
+                    // finds the waiter registered below.
+                    if Task.isCancelled { return CancellationError() }
+                    if state.pending[id] != nil {
+                        return MvAuthError.malformedResponse("duplicate outgoing message id")
+                    }
+                    let timeoutTask = Task { [weak self, timeout] in
+                        try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        self?.resolve(id, with: .failure(MvAuthError.timeout))
+                    }
+                    state.pending[id] = Waiter(continuation: cont, timeoutTask: timeoutTask)
+                    return nil
+                }
+                if let refusal {
+                    cont.resume(throwing: refusal)
                     return
                 }
-                // Checked under the lock: a cancellation that lands after this
-                // check runs `onCancel`, which blocks on the lock and then
-                // finds the waiter registered below.
-                if Task.isCancelled {
-                    lock.unlock()
-                    cont.resume(throwing: CancellationError())
-                    return
-                }
-                if pending[id] != nil {
-                    lock.unlock()
-                    cont.resume(throwing: MvAuthError.malformedResponse("duplicate outgoing message id"))
-                    return
-                }
-                let timeoutTask = Task { [weak self, timeout] in
-                    try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
-                    self?.resolve(id, with: .failure(MvAuthError.timeout))
-                }
-                pending[id] = Waiter(continuation: cont, timeoutTask: timeoutTask)
-                lock.unlock()
 
                 let transport = self.transport
                 Task { [weak self] in
@@ -153,9 +159,7 @@ final class WSSession: @unchecked Sendable {
     /// lock is what makes "exactly one outcome" hold: whoever removes the
     /// waiter resumes it; everyone else finds nothing.
     private func resolve(_ id: String, with result: Result<CtrlReply, Error>) {
-        lock.lock()
-        let waiter = pending.removeValue(forKey: id)
-        lock.unlock()
+        let waiter = state.withLock { $0.pending.removeValue(forKey: id) }
         guard let waiter else { return }
         waiter.timeoutTask.cancel()
         waiter.continuation.resume(with: result)
@@ -164,13 +168,12 @@ final class WSSession: @unchecked Sendable {
     /// Mark the session dead and fail every waiter with `error`. The first
     /// terminal error wins and is what later sends see.
     private func terminate(_ error: MvAuthError) {
-        lock.lock()
-        if terminalError == nil { terminalError = error }
-        let finalError = terminalError ?? error
-        let waiters = pending
-        pending.removeAll()
-        lock.unlock()
-        for waiter in waiters.values {
+        let (finalError, waiters) = state.withLock { state in
+            if state.terminalError == nil { state.terminalError = error }
+            defer { state.pending.removeAll() }
+            return (state.terminalError ?? error, Array(state.pending.values))
+        }
+        for waiter in waiters {
             waiter.timeoutTask.cancel()
             waiter.continuation.resume(throwing: finalError)
         }
@@ -189,11 +192,13 @@ final class WSSession: @unchecked Sendable {
               let ctrl = obj["ctrl"] as? [String: Any],
               let id = ctrl["id"] as? String, !id.isEmpty
         else { return nil }
+        let params = ctrl["params"] as? [String: Any] ?? [:]
+        guard let paramsJSON = try? JSONSerialization.data(withJSONObject: params) else { return nil }
         return CtrlReply(
             id: id,
             code: intValue(ctrl["code"]),
             text: ctrl["text"] as? String,
-            params: ctrl["params"] as? [String: Any] ?? [:]
+            paramsJSON: paramsJSON
         )
     }
 

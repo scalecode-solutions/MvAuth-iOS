@@ -20,7 +20,7 @@ protocol WSTransport: AnyObject, Sendable {
 }
 
 /// `URLSessionWebSocketTask`-backed transport.
-final class URLSessionWSTransport: WSTransport, @unchecked Sendable {
+final class URLSessionWSTransport: WSTransport {
     private let task: URLSessionWebSocketTask
 
     init(session: URLSession, url: URL) {

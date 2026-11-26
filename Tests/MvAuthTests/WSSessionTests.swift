@@ -269,4 +269,22 @@ final class WSSessionTests: XCTestCase {
         first.cancel()
         _ = try? await first.value
     }
+
+    /// `CtrlReply` carries `params` as JSON bytes so it can cross from the
+    /// read loop to the sender. The round trip must keep what the parsers
+    /// tell apart: JSON booleans vs numbers, nested lists, null.
+    func testParamsSurviveTheJSONRoundTrip() throws {
+        let frame = #"{"ctrl":{"id":"a","code":200,"params":{"b":true,"n":1,"d":1.5,"s":"x","z":null,"users":[{"id":"U-1"}],"o":{"k":false}}}}"#
+        let params = try XCTUnwrap(WSSession.parseCtrl(frame)).params
+        let b = try XCTUnwrap(params["b"] as? NSNumber)
+        let n = try XCTUnwrap(params["n"] as? NSNumber)
+        XCTAssertEqual(CFGetTypeID(b), CFBooleanGetTypeID(), "a JSON true stays a boolean")
+        XCTAssertNotEqual(CFGetTypeID(n), CFBooleanGetTypeID(), "a JSON 1 stays a number")
+        XCTAssertEqual(n.intValue, 1)
+        XCTAssertEqual(params["d"] as? Double, 1.5)
+        XCTAssertEqual(params["s"] as? String, "x")
+        XCTAssertTrue(params["z"] is NSNull)
+        XCTAssertEqual((params["users"] as? [[String: Any]])?.first?["id"] as? String, "U-1")
+        XCTAssertEqual((params["o"] as? [String: Any])?["k"] as? Bool, false)
+    }
 }

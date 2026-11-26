@@ -2,9 +2,9 @@ import Foundation
 
 /// A pair of access + refresh tokens with their expirations.
 ///
-/// Mirrors the shape Clingy's `TokenManager` already uses — by intent, so an
-/// app can pull this through `JSONEncoder` / `JSONDecoder` and pipe it into
-/// the same Keychain layout if it wants cross-app sharing later.
+/// Codable by intent, so an app can pull this through `JSONEncoder` /
+/// `JSONDecoder` and pipe it into its own Keychain layout, or share it with
+/// another app later.
 public struct TokenSet: Codable, Sendable, Equatable {
     public let accessToken: String
     public let refreshToken: String

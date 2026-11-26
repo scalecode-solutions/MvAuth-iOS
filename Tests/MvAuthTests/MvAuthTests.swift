@@ -75,16 +75,16 @@ final class MvAuthTests: XCTestCase {
         XCTAssertNil(ClientInfo.test(deviceID: "").effectiveDeviceID)
     }
 
-    // MARK: Device ID scoping (the Clingy collision)
+    // MARK: Device ID scoping (the shared vendor id collision)
 
-    /// Clingy and every Lab share one identifierForVendor. mvServer must see
-    /// a different `dev` per app, or a Lab login revokes Clingy's session.
+    /// Every app from one team shares one identifierForVendor. mvServer must
+    /// see a different `dev` per app, or one app's login revokes another's session.
     func testAppsSharingAVendorIDGetDistinctServerDeviceIDs() {
         let vendor = "5E1F0000-AAAA-BBBB-CCCC-000000000001"
         let trax = ClientInfo.test(deviceID: vendor, app: "dev.scalecode.TraxLab").effectiveDeviceID
         let pix = ClientInfo.test(deviceID: vendor, app: "dev.scalecode.PixLab").effectiveDeviceID
         XCTAssertNotEqual(trax, pix)
-        XCTAssertNotEqual(trax, vendor, "the raw vendor id is what Clingy sends")
+        XCTAssertNotEqual(trax, vendor, "the raw vendor id is what an unscoped app sends")
         XCTAssertNotEqual(pix, vendor)
         XCTAssertEqual(trax, ClientInfo.test(deviceID: vendor, app: "dev.scalecode.TraxLab").effectiveDeviceID,
                        "stable across launches")

@@ -13,7 +13,7 @@ import Foundation
 ///
 /// The connection is *not* held open across calls.
 ///
-/// Apps that also want the long-lived chat WS (Clingy) should not use this
+/// Apps that also keep a long-lived chat WS open should not use this
 /// client for that — they should keep their own WS open and use this only
 /// for the initial credential exchange. For relay-only apps, that's fine:
 /// you log in once, store the tokens, refresh as needed.
@@ -202,7 +202,7 @@ public actor MvAuthClient {
     ///   device" by device id, so the client needs one; without it nothing
     ///   would be revoked, and this throws before connecting.
     /// - `allDevices: true` revokes every refresh token the user has, on
-    ///   every device and in every app (Clingy included), deletes all of the
+    ///   every device and in every other app on the account, deletes all of the
     ///   user's push registrations, and blocks `accessToken` immediately.
     ///
     /// Needs a valid access token (mvServer only accepts `logout` on a

@@ -42,7 +42,7 @@ final class IntegrationTests: XCTestCase {
 
     /// `acc {user:"new"}` — MvAuth has no registration yet, so this drives the
     /// socket directly, exactly like mvServer's own integration suite.
-    private func register(_ prefix: String) async throws -> Account {
+    nonisolated(nonsending) private func register(_ prefix: String) async throws -> Account {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let ws = WSSession(transport: URLSessionWSTransport(session: session, url: wsURL), timeout: 10)
@@ -65,7 +65,7 @@ final class IntegrationTests: XCTestCase {
         return Account(email: email, password: password, userID: uid, firstName: firstName)
     }
 
-    private func expectError(file: StaticString = #filePath, line: UInt = #line,
+    nonisolated(nonsending) private func expectError(file: StaticString = #filePath, line: UInt = #line,
                              _ body: () async throws -> Void) async -> MvAuthError? {
         do { try await body(); XCTFail("expected failure", file: file, line: line); return nil }
         catch let e as MvAuthError { return e }
@@ -102,7 +102,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(after?.requiresReauth, true, "logout revoked this device's refresh token")
     }
 
-    // MARK: The Clingy collision, against the real server
+    // MARK: The shared vendor id collision, against the real server
 
     /// Two apps on one phone (same vendor id), same account. With scoping,
     /// the second app's password login must leave the first app's session
@@ -123,13 +123,13 @@ final class IntegrationTests: XCTestCase {
     /// really does revoke the other app — i.e. that scoping is what fixes it.
     func testUnscopedAppsOnOnePhoneRevokeEachOther() async throws {
         let me = try await register("mvauthraw")
-        let clingyLike = client(info(app: nil, scoped: false))
+        let unscopedApp = client(info(app: nil, scoped: false))
         let lab = client(info(app: "dev.scalecode.IntegLabA", scoped: false))
 
-        let first = try await clingyLike.login(username: me.email, password: me.password)
+        let first = try await unscopedApp.login(username: me.email, password: me.password)
         _ = try await lab.login(username: me.email, password: me.password)
 
-        let error = await expectError { _ = try await clingyLike.refresh(refreshToken: first.tokens.refreshToken) }
+        let error = await expectError { _ = try await unscopedApp.refresh(refreshToken: first.tokens.refreshToken) }
         XCTAssertEqual(error?.requiresReauth, true, "basic login on the shared device id revoked it")
     }
 

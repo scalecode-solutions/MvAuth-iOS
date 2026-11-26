@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Synchronization
 
 /// What `MvAuthSession` persists between launches.
 public struct MvAuthStoredSession: Codable, Sendable, Equatable {
@@ -25,25 +26,21 @@ public protocol MvAuthTokenStore: Sendable {
 
 /// Keeps the session for the life of the process only. Nothing survives a
 /// relaunch. The default, and what tests use.
-public final class InMemoryTokenStore: MvAuthTokenStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: MvAuthStoredSession?
+public final class InMemoryTokenStore: MvAuthTokenStore {
+    private let stored: Mutex<MvAuthStoredSession?>
 
-    public init(_ initial: MvAuthStoredSession? = nil) { stored = initial }
+    public init(_ initial: MvAuthStoredSession? = nil) { stored = Mutex(initial) }
 
     public func load() throws -> MvAuthStoredSession? {
-        lock.lock(); defer { lock.unlock() }
-        return stored
+        stored.withLock { $0 }
     }
 
     public func save(_ session: MvAuthStoredSession) throws {
-        lock.lock(); defer { lock.unlock() }
-        stored = session
+        stored.withLock { $0 = session }
     }
 
     public func clear() throws {
-        lock.lock(); defer { lock.unlock() }
-        stored = nil
+        stored.withLock { $0 = nil }
     }
 }
 

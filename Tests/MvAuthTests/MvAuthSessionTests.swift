@@ -500,7 +500,7 @@ final class MvAuthSessionTests: XCTestCase {
     }
 }
 
-private final class FailingStore: MvAuthTokenStore, @unchecked Sendable {
+private struct FailingStore: MvAuthTokenStore {
     struct Broken: Error {}
     func load() throws -> MvAuthStoredSession? { throw Broken() }
     func save(_ session: MvAuthStoredSession) throws { throw Broken() }

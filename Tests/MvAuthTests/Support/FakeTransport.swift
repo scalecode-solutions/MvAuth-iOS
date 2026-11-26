@@ -1,70 +1,96 @@
 import Foundation
+import Synchronization
 @testable import MvAuth
 
 /// A scripted socket. Whatever the client sends goes to `handler`, which can
 /// push frames back, close the socket, throw (a failed send), or do nothing
 /// (a silent server).
-final class FakeTransport: WSTransport, @unchecked Sendable {
+///
+/// Frames the server pushes wait in an inbox until the client's single read
+/// loop asks for them; once the socket ends, the inbox drains first and then
+/// every read throws the end (like `AsyncThrowingStream.finish(throwing:)`).
+final class FakeTransport: WSTransport {
     typealias Handler = @Sendable (_ message: [String: Any], _ socket: FakeTransport) throws -> Void
 
-    private let lock = NSLock()
-    private let continuation: AsyncThrowingStream<String, Error>.Continuation
-    private var iterator: AsyncThrowingStream<String, Error>.AsyncIterator
-    private var handler: Handler
-    private var _sent: [[String: Any]] = []
-    private var _closeInfo: (code: Int, reason: String)?
-    private var _cancelled = false
-    private var _resumed = false
+    private struct State {
+        var handler: Handler
+        var sentTexts: [String] = []
+        var closeInfo: (code: Int, reason: String)?
+        var cancelled = false
+        var resumed = false
+        var inbox: [String] = []
+        var end: (any Error)?
+        var reader: CheckedContinuation<String, Error>?
+    }
+
+    private let state: Mutex<State>
 
     init(handler: @escaping Handler = { _, _ in }) {
-        let (stream, continuation) = AsyncThrowingStream.makeStream(of: String.self)
-        self.continuation = continuation
-        self.iterator = stream.makeAsyncIterator()
-        self.handler = handler
+        state = Mutex(State(handler: handler))
     }
 
     func setHandler(_ handler: @escaping Handler) {
-        lock.lock(); self.handler = handler; lock.unlock()
+        state.withLock { $0.handler = handler }
     }
 
     // MARK: WSTransport
 
-    func resume() { lock.lock(); _resumed = true; lock.unlock() }
+    func resume() { state.withLock { $0.resumed = true } }
 
     func send(_ text: String) async throws {
-        let message = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-        let handler = lock.withLock {
-            _sent.append(message)
-            return self.handler
+        let handler = state.withLock { state in
+            state.sentTexts.append(text)
+            return state.handler
         }
-        try handler(message, self)
+        try handler(Self.object(text), self)
     }
 
     func receive() async throws -> String {
-        guard let next = try await iterator.next() else {
-            throw URLError(.networkConnectionLost)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+                let ready = state.withLock { state -> Result<String, Error>? in
+                    if !state.inbox.isEmpty { return .success(state.inbox.removeFirst()) }
+                    if Task.isCancelled { state.end = state.end ?? URLError(.networkConnectionLost) }
+                    if let end = state.end { return .failure(end) }
+                    state.reader = cont
+                    return nil
+                }
+                if let ready { cont.resume(with: ready) }
+            }
+        } onCancel: {
+            // A cancelled read ends the stream, as AsyncThrowingStream's does.
+            finish(URLError(.networkConnectionLost))
         }
-        return next
     }
 
     func cancel() {
-        lock.lock(); _cancelled = true; lock.unlock()
-        continuation.finish(throwing: URLError(.cancelled))
+        state.withLock { $0.cancelled = true }
+        finish(URLError(.cancelled))
     }
 
     var closeInfo: (code: Int, reason: String)? {
-        lock.lock(); defer { lock.unlock() }
-        return _closeInfo
+        state.withLock { $0.closeInfo }
     }
 
     // MARK: Test controls
 
-    var sent: [[String: Any]] { lock.lock(); defer { lock.unlock() }; return _sent }
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return _cancelled }
-    var isResumed: Bool { lock.lock(); defer { lock.unlock() }; return _resumed }
+    var sent: [[String: Any]] { state.withLock { $0.sentTexts }.map(Self.object) }
+    var isCancelled: Bool { state.withLock { $0.cancelled } }
+    var isResumed: Bool { state.withLock { $0.resumed } }
 
     /// Push a raw frame to the client.
-    func push(_ text: String) { continuation.yield(text) }
+    func push(_ text: String) {
+        let reader = state.withLock { state -> CheckedContinuation<String, Error>? in
+            guard state.end == nil else { return nil }   // dropped after the end
+            if let reader = state.reader {
+                state.reader = nil
+                return reader
+            }
+            state.inbox.append(text)
+            return nil
+        }
+        reader?.resume(returning: text)
+    }
 
     /// Push a JSON object frame to the client.
     func push(json: [String: Any]) {
@@ -82,13 +108,30 @@ final class FakeTransport: WSTransport, @unchecked Sendable {
 
     /// The server closes the socket with a close frame.
     func closeFromServer(code: Int, reason: String) {
-        lock.lock(); _closeInfo = (code, reason); lock.unlock()
-        continuation.finish(throwing: URLError(.networkConnectionLost))
+        state.withLock { $0.closeInfo = (code, reason) }
+        finish(URLError(.networkConnectionLost))
     }
 
     /// The connection dies without a close frame.
     func fail(_ error: Error = URLError(.networkConnectionLost)) {
-        continuation.finish(throwing: error)
+        finish(error)
+    }
+
+    /// End the stream: the first end wins; a waiting read gets it unless
+    /// frames are still queued.
+    private func finish(_ error: any Error) {
+        let (reader, end) = state.withLock { state -> (CheckedContinuation<String, Error>?, any Error) in
+            if state.end == nil { state.end = error }
+            let end = state.end ?? error
+            guard state.inbox.isEmpty, let reader = state.reader else { return (nil, end) }
+            state.reader = nil
+            return (reader, end)
+        }
+        reader?.resume(throwing: end)
+    }
+
+    private static func object(_ text: String) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
     }
 }
 
