@@ -152,6 +152,18 @@ final class WSSessionTests: XCTestCase {
         XCTAssertLessThan(took, .milliseconds(500))
     }
 
+    /// The first terminal error is the one every later send sees: a local
+    /// close after the server already closed doesn't overwrite why it died.
+    func testFirstTerminalErrorSticksAcrossClose() async {
+        let (ws, transport) = makeSession(timeout: 30) { _, _ in }
+        transport.closeFromServer(code: 1011, reason: "server error")
+        try? await Task.sleep(nanoseconds: 50_000_000) // let the read loop see it
+        ws.close()
+        await assertThrows(.connectionClosed(code: 1011, reason: "server error")) {
+            _ = try await ws.send(["id": "after-close"])
+        }
+    }
+
     func testCloseFailsPendingRequestAndLaterSends() async {
         let (ws, transport) = makeSession(timeout: 30) { _, _ in }
         let task = Task { try await ws.send(["id": "x"]) }
