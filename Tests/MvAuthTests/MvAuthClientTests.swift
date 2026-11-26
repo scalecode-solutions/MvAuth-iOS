@@ -223,6 +223,71 @@ final class MvAuthClientTests: XCTestCase {
         XCTAssertEqual(error, .malformedResponse("missing access token"))
     }
 
+    // MARK: refreshSession
+
+    func testRefreshSessionReturnsProfileFields() async throws {
+        server.refreshOutcomes["r"] = .success(userID: "U-ALEX")
+        let result = try await server.client().refreshSession(refreshToken: "r")
+        XCTAssertEqual(result.userID, "U-ALEX")
+        XCTAssertEqual(result.handle, "alextest")
+        XCTAssertEqual(result.displayName, "Alex")
+        XCTAssertEqual(result.isAdmin, false)
+        XCTAssertEqual(result.emailVerified, true)
+        XCTAssertTrue(result.tokens.refreshToken.hasPrefix("refresh-"))
+    }
+
+    /// mvServer omits handle/displayName when the account has none.
+    func testRefreshSessionWithoutHandleOrDisplayName() async throws {
+        server.accounts = ["x@example.com": .init(password: "p", userID: "U-X", isAdmin: true)]
+        server.refreshOutcomes["r"] = .success(userID: "U-X")
+        let result = try await server.client().refreshSession(refreshToken: "r")
+        XCTAssertNil(result.handle)
+        XCTAssertNil(result.displayName)
+        XCTAssertTrue(result.isAdmin)
+    }
+
+    func testRefreshSessionIgnoresWronglyTypedFields() async throws {
+        server.refreshOutcomes["r"] = .success(userID: "U-ALEX")
+        server.mutateSuccessParams = {
+            $0["isAdmin"] = 1          // a number, not a JSON bool
+            $0["emailVerified"] = "true"
+            $0["handle"] = ""
+            $0["displayName"] = 42
+        }
+        let result = try await server.client().refreshSession(refreshToken: "r")
+        XCTAssertFalse(result.isAdmin, "only a JSON true grants admin")
+        XCTAssertNil(result.emailVerified)
+        XCTAssertNil(result.handle)
+        XCTAssertNil(result.displayName)
+    }
+
+    func testRefreshSessionWithoutUserIsMalformedButRefreshStaysLenient() async throws {
+        server.refreshOutcomes["r"] = .success(userID: "U-ALEX")
+        server.mutateSuccessParams = { $0.removeValue(forKey: "user") }
+        let error = await expectError { _ = try await self.server.client().refreshSession(refreshToken: "r") }
+        XCTAssertEqual(error, .malformedResponse("missing user id"))
+        // refresh() never required `user` and still doesn't.
+        _ = try await server.client().refresh(refreshToken: "r")
+    }
+
+    func testRefreshSessionMapsErrorsLikeRefresh() async {
+        server.refreshOutcomes["r"] = .rejected(text: "refresh token expired", reason: "token_expired")
+        let error = await expectError { _ = try await self.server.client().refreshSession(refreshToken: "r") }
+        XCTAssertEqual(error, .refreshTokenExpired)
+    }
+
+    func testRefreshResultUpdatesProfileButKeepsLoginOnlyFields() {
+        let profile = UserProfile(userID: "U", handle: "old", email: "e@x.com", displayName: "Old",
+                                  firstName: "F", lastName: "L", isAdmin: true)
+        let tokens = TokenSet(accessToken: "a", refreshToken: "r", accessTokenExpiry: Date(), refreshTokenExpiry: Date())
+        let updated = RefreshResult(tokens: tokens, userID: "U", handle: "new", displayName: nil, isAdmin: false)
+            .updating(profile)
+        XCTAssertEqual(updated, UserProfile(userID: "U", handle: "new", email: "e@x.com", displayName: nil,
+                                            firstName: "F", lastName: "L", isAdmin: false))
+        let otherUser = RefreshResult(tokens: tokens, userID: "SOMEONE-ELSE", handle: "evil", isAdmin: true)
+        XCTAssertEqual(otherUser.updating(profile), profile, "never graft another user's fields onto a profile")
+    }
+
     // MARK: searchUsers
 
     private func seedDirectory() {

@@ -18,6 +18,9 @@ import Foundation
 /// for the initial credential exchange. For relay-only apps, that's fine:
 /// you log in once, store the tokens, refresh as needed.
 ///
+/// Most apps want `MvAuthSession` on top of this: it stores the tokens,
+/// shares one refresh between callers and handles logout.
+///
 /// ## Refreshing
 ///
 /// mvServer rotates the refresh token on every successful `refresh()` and
@@ -158,11 +161,26 @@ public actor MvAuthClient {
 
     /// Rotate an expiring access token. Returns a fresh `TokenSet`; the old
     /// refresh token is dead once this succeeds, so store the result.
-    /// Profile fields are *not* re-fetched.
+    /// Use `refreshSession(refreshToken:)` to also get the profile fields
+    /// the server sends back.
     public func refresh(
         refreshToken: String,
         sessionID: String? = nil
     ) async throws -> TokenSet {
+        try Self.parseTokens(from: await refreshExchange(refreshToken: refreshToken, sessionID: sessionID))
+    }
+
+    /// `refresh`, plus the user id, handle, display name, admin flag and
+    /// email-verified flag mvServer returns with the new pair.
+    public func refreshSession(
+        refreshToken: String,
+        sessionID: String? = nil
+    ) async throws -> RefreshResult {
+        try Self.parseRefreshReply(await refreshExchange(refreshToken: refreshToken, sessionID: sessionID))
+    }
+
+    /// The `refresh` exchange; returns the success params.
+    private func refreshExchange(refreshToken: String, sessionID: String?) async throws -> [String: Any] {
         try await withSession { ws in
             try await self.handshake(ws, sessionID: sessionID)
             let reply = try await ws.send([
@@ -173,7 +191,7 @@ public actor MvAuthClient {
                 throw MvAuthError.malformedResponse("missing code field")
             }
             guard code == 200 else { throw Self.refreshError(code: code, reply: reply) }
-            return try Self.parseTokens(from: reply.params)
+            return reply.params
         }
     }
 
@@ -272,6 +290,32 @@ public actor MvAuthClient {
             isAdmin: params["isAdmin"] as? Bool ?? false
         )
         return LoginResult(tokens: tokens, profile: profile)
+    }
+
+    static func parseRefreshReply(_ params: [String: Any]) throws -> RefreshResult {
+        let tokens = try parseTokens(from: params)
+        guard let userID = params["user"] as? String, !userID.isEmpty else {
+            throw MvAuthError.malformedResponse("missing user id")
+        }
+        return RefreshResult(
+            tokens: tokens,
+            userID: userID,
+            handle: nonEmpty(params["handle"]),
+            displayName: nonEmpty(params["displayName"]),
+            isAdmin: strictBool(params["isAdmin"]) ?? false,
+            emailVerified: strictBool(params["emailVerified"])
+        )
+    }
+
+    private static func nonEmpty(_ raw: Any?) -> String? {
+        guard let s = raw as? String, !s.isEmpty else { return nil }
+        return s
+    }
+
+    /// JSON booleans only: `as? Bool` would also accept the numbers 0 and 1.
+    private static func strictBool(_ raw: Any?) -> Bool? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
     }
 
     static func parseTokens(from params: [String: Any]) throws -> TokenSet {

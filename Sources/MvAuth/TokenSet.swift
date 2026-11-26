@@ -123,3 +123,54 @@ public struct UserSummary: Codable, Sendable, Equatable, Identifiable {
         return userID
     }
 }
+
+/// Everything mvServer returns on a successful `refresh`
+/// (`handlers/refresh.go` `finishRefreshSuccess`).
+///
+/// The refresh reply carries the account's *current* handle, display name
+/// and admin flag, so an app can pick up a rename without logging in again.
+/// It does **not** carry email, first name or last name; those only come
+/// with a password login.
+public struct RefreshResult: Sendable, Equatable {
+    public let tokens: TokenSet
+    public let userID: String
+    /// nil when the account has no handle (mvServer omits the key).
+    public let handle: String?
+    /// nil when the account has no display name (mvServer omits the key).
+    public let displayName: String?
+    public let isAdmin: Bool
+    /// nil if the server didn't send it.
+    public let emailVerified: Bool?
+
+    public init(
+        tokens: TokenSet,
+        userID: String,
+        handle: String? = nil,
+        displayName: String? = nil,
+        isAdmin: Bool = false,
+        emailVerified: Bool? = nil
+    ) {
+        self.tokens = tokens
+        self.userID = userID
+        self.handle = handle
+        self.displayName = displayName
+        self.isAdmin = isAdmin
+        self.emailVerified = emailVerified
+    }
+
+    /// `profile` with this refresh's handle, display name and admin flag
+    /// applied. Email and names are kept from `profile`. Returns `profile`
+    /// unchanged if it belongs to a different user.
+    public func updating(_ profile: UserProfile) -> UserProfile {
+        guard profile.userID == userID else { return profile }
+        return UserProfile(
+            userID: userID,
+            handle: handle,
+            email: profile.email,
+            displayName: displayName,
+            firstName: profile.firstName,
+            lastName: profile.lastName,
+            isAdmin: isAdmin
+        )
+    }
+}
