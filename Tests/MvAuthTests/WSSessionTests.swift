@@ -156,8 +156,13 @@ final class WSSessionTests: XCTestCase {
     /// close after the server already closed doesn't overwrite why it died.
     func testFirstTerminalErrorSticksAcrossClose() async {
         let (ws, transport) = makeSession(timeout: 30) { _, _ in }
+        let pending = Task { try await ws.send(["id": "before"]) }
         transport.closeFromServer(code: 1011, reason: "server error")
-        try? await Task.sleep(nanoseconds: 50_000_000) // let the read loop see it
+        // Whether the send registered before or after the read loop saw the
+        // close, it fails with 1011 only once terminate() has run. No sleep.
+        await assertThrows(.connectionClosed(code: 1011, reason: "server error")) {
+            _ = try await pending.value
+        }
         ws.close()
         await assertThrows(.connectionClosed(code: 1011, reason: "server error")) {
             _ = try await ws.send(["id": "after-close"])
