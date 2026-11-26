@@ -1,36 +1,50 @@
 import Foundation
 
-/// One-shot WebSocket login client for mvServer.
+/// One-shot WebSocket client for mvServer's auth surface.
 ///
-/// mvServer's auth surface is a single `/v0/ws` WebSocket endpoint. The login
-/// flow is three messages on a fresh connection:
+/// mvServer's auth surface is the `/v0/ws` WebSocket. Every call here opens a
+/// fresh connection, runs a short exchange, and closes:
 ///
 ///   1. Connect (HTTP upgrade)
-///   2. `hi` handshake — protocol version, device id, optional session id
-///   3. `login` — basic-auth scheme with base64(`user:pass`)
-///   4. Server replies with the JWT pair + profile fields
+///   2. `hi` handshake — protocol version, device id, client metadata
+///   3. The verb: `login`, `refresh`, or a token `login` followed by
+///      `search` / `logout`
+///   4. Close
 ///
-/// `MvAuthClient` opens the WS, runs the dance, returns the result, and
-/// closes. The connection is *not* held open across calls — each `login()`
-/// or `refresh()` opens its own short-lived socket.
+/// The connection is *not* held open across calls.
 ///
 /// Apps that also want the long-lived chat WS (Clingy) should not use this
 /// client for that — they should keep their own WS open and use this only
 /// for the initial credential exchange. For relay-only apps, that's fine:
 /// you log in once, store the tokens, refresh as needed.
+///
+/// ## Refreshing
+///
+/// mvServer rotates the refresh token on every successful `refresh()` and
+/// treats replay of an already-rotated token as theft (it revokes the whole
+/// token family). Never run two refreshes with the same refresh token at the
+/// same time: share one in-flight refresh between callers, and always store
+/// the `TokenSet` it returns.
+///
+/// ## Errors
+///
+/// Use `MvAuthError.requiresReauth`, `.isAccessTokenExpired`,
+/// `.isRateLimited` and `.isTransient` to decide what to do with a failure.
 public actor MvAuthClient {
     public let serverURL: URL
     public let clientInfo: ClientInfo
     public var requestTimeout: TimeInterval
 
-    private let session: URLSession
+    private let makeTransport: @Sendable () -> WSTransport
+    /// The URLSession this client created itself (and so must invalidate).
+    private let ownedSession: URLSession?
 
     /// - Parameters:
     ///   - serverURL: e.g. `URL(string: "wss://api.mvchat.app/v0/ws")!`
     ///   - clientInfo: identification metadata for the handshake
     ///   - requestTimeout: per-message timeout. Default 30 s.
     ///   - urlSession: customize for testing or proxying. Default uses
-    ///     a shared ephemeral session so credentials don't accidentally
+    ///     a private ephemeral session so credentials don't accidentally
     ///     end up in URLCache.
     public init(
         serverURL: URL,
@@ -38,179 +52,215 @@ public actor MvAuthClient {
         requestTimeout: TimeInterval = 30,
         urlSession: URLSession? = nil
     ) {
-        self.serverURL = serverURL
-        self.clientInfo = clientInfo
-        self.requestTimeout = requestTimeout
+        let session: URLSession
         if let urlSession {
-            self.session = urlSession
+            session = urlSession
+            self.ownedSession = nil
         } else {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.waitsForConnectivity = false
-            self.session = URLSession(configuration: cfg)
+            session = URLSession(configuration: cfg)
+            self.ownedSession = session
         }
+        self.serverURL = serverURL
+        self.clientInfo = clientInfo
+        self.requestTimeout = requestTimeout
+        self.makeTransport = { URLSessionWSTransport(session: session, url: serverURL) }
+    }
+
+    /// Internal: inject the socket, for tests.
+    init(
+        serverURL: URL,
+        clientInfo: ClientInfo,
+        requestTimeout: TimeInterval,
+        transportFactory: @escaping @Sendable () -> WSTransport
+    ) {
+        self.serverURL = serverURL
+        self.clientInfo = clientInfo
+        self.requestTimeout = requestTimeout
+        self.makeTransport = transportFactory
+        self.ownedSession = nil
+    }
+
+    deinit {
+        ownedSession?.finishTasksAndInvalidate()
     }
 
     // MARK: - Public API
 
-    /// Authenticate a username + password and return the resulting tokens
-    /// + profile. Throws `MvAuthError` on failure.
+    /// Authenticate a username (email or handle) + password and return the
+    /// resulting tokens + profile.
+    ///
+    /// mvServer treats a password login as a fresh start for this device: it
+    /// revokes every other refresh token for this user + device id (see
+    /// `ClientInfo` "Device ID scoping").
+    ///
+    /// - Parameter sessionID: resumes a *detached* long-lived session. Only
+    ///   meaningful for apps that hold a chat socket; one-shot callers
+    ///   should leave it nil.
     public func login(
         username: String,
         password: String,
         sessionID: String? = nil
     ) async throws -> LoginResult {
-        let session = WSSession(serverURL: serverURL, urlSession: self.session, timeout: requestTimeout)
-        try await session.connect()
-        defer { Task { await session.close() } }
-
-        // 1. Handshake
-        _ = try await session.send([
-            "id": UUID().uuidString,
-            "hi": clientInfo.handshakeDict(sessionID: sessionID)
-        ])
-
-        // 2. Login
-        let secret = Data("\(username):\(password)".utf8).base64EncodedString()
-        let response = try await session.send([
-            "id": UUID().uuidString,
-            "login": [
-                "scheme": "basic",
-                "secret": secret
-            ]
-        ])
-
-        return try parseLoginResponse(response)
+        try await withSession { ws in
+            try await self.handshake(ws, sessionID: sessionID)
+            let secret = Data("\(username):\(password)".utf8).base64EncodedString()
+            let reply = try await ws.send([
+                "id": Self.newID(),
+                "login": ["scheme": "basic", "secret": secret]
+            ])
+            return try Self.parseLoginReply(reply)
+        }
     }
 
-    /// Search for users by handle, email, display name, or any name field.
+    /// Search for users by handle, display name, first name or last name.
     ///
-    /// Opens a fresh WebSocket, authenticates the session via `scheme:token`
-    /// using the provided access token, sends mvServer's `search` message,
-    /// returns the matched users.
+    /// Signs the socket in with `accessToken` (a token login — mvServer
+    /// records it as a sign-in on this device), then sends `search`. mvServer
+    /// substring-matches `display_name`, `handle`, `first_name` and
+    /// `last_name` (`store/users.go` `SearchUsers`) and leaves the caller out
+    /// of the results. **Email is not searched** — it is only returned on
+    /// each hit — so an email address finds nobody unless it also appears
+    /// in a name. `%` and `_` in the query act as SQL wildcards.
     ///
-    /// The match query goes through mvServer's fuzzy `ILIKE` matching against
-    /// `email`, `handle_lower`, `display_name`, `first_name`, `last_name`.
-    /// Self is excluded server-side. Limit defaults to 10; mvServer caps at 50.
+    /// - Parameter limit: 1...50, default 10. mvServer silently replaces
+    ///   anything above 50 with 20 and drops the caller *after* applying the
+    ///   limit, so this asks for one extra and trims.
+    /// - Returns: `[]` without touching the network for a blank query.
+    /// - Throws: `MvAuthError` with `isAccessTokenExpired` when the access
+    ///   token has expired — refresh and retry.
     public func searchUsers(
         query: String,
         accessToken: String,
         limit: Int = 10
     ) async throws -> [UserSummary] {
-        let session = WSSession(serverURL: serverURL, urlSession: self.session, timeout: requestTimeout)
-        try await session.connect()
-        defer { Task { await session.close() } }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let wanted = min(max(limit, 1), 50)
 
-        // 1. handshake
-        _ = try await session.send([
-            "id": UUID().uuidString,
-            "hi": clientInfo.handshakeDict(sessionID: nil)
-        ])
+        return try await withSession { ws in
+            try await self.handshake(ws, sessionID: nil)
+            try await self.tokenLogin(ws, accessToken: accessToken)
 
-        // 2. token-based session login
-        let loginResp = try await session.send([
-            "id": UUID().uuidString,
-            "login": [
-                "scheme": "token",
-                "secret": accessToken
-            ]
-        ])
-        guard let code = loginResp["code"] as? Int, code == 200 else {
-            throw MvAuthError.serverError(
-                code: (loginResp["code"] as? Int) ?? 0,
-                text: loginResp["text"] as? String
-            )
-        }
-
-        // 3. search
-        let searchResp = try await session.send([
-            "id": UUID().uuidString,
-            "search": [
-                "query": query,
-                "limit": limit
-            ]
-        ])
-        guard let scode = searchResp["code"] as? Int, scode == 200 else {
-            throw MvAuthError.serverError(
-                code: (searchResp["code"] as? Int) ?? 0,
-                text: searchResp["text"] as? String
-            )
-        }
-        guard let params = searchResp["params"] as? [String: Any],
-              let usersRaw = params["users"] as? [[String: Any]]
-        else {
-            // No users field — treat as empty result (search returned nothing).
-            return []
-        }
-
-        return usersRaw.compactMap { dict -> UserSummary? in
-            guard let id = dict["id"] as? String ?? dict["user"] as? String else { return nil }
-            return UserSummary(
-                userID: id,
-                handle: dict["handle"] as? String,
-                displayName: dict["displayName"] as? String,
-                firstName: dict["firstName"] as? String,
-                lastName: dict["lastName"] as? String,
-                email: dict["email"] as? String
-            )
+            let reply = try await ws.send([
+                "id": Self.newID(),
+                "search": ["query": trimmed, "limit": min(wanted + 1, 50)]
+            ])
+            try Self.requireSuccess(reply)
+            guard let raw = reply.params["users"] else { return [] }
+            guard let users = raw as? [[String: Any]] else {
+                throw MvAuthError.malformedResponse("users is not a list")
+            }
+            return Array(users.compactMap(Self.parseUserSummary).prefix(wanted))
         }
     }
 
-    /// Rotate an expiring access token. Returns a fresh `TokenSet`.
-    /// Profile fields are *not* re-fetched; if you need them, call `login`
-    /// again with the original credentials.
+    /// Rotate an expiring access token. Returns a fresh `TokenSet`; the old
+    /// refresh token is dead once this succeeds, so store the result.
+    /// Profile fields are *not* re-fetched.
     public func refresh(
         refreshToken: String,
         sessionID: String? = nil
     ) async throws -> TokenSet {
-        let session = WSSession(serverURL: serverURL, urlSession: self.session, timeout: requestTimeout)
-        try await session.connect()
-        defer { Task { await session.close() } }
+        try await withSession { ws in
+            try await self.handshake(ws, sessionID: sessionID)
+            let reply = try await ws.send([
+                "id": Self.newID(),
+                "refresh": ["token": refreshToken]
+            ])
+            guard let code = reply.code else {
+                throw MvAuthError.malformedResponse("missing code field")
+            }
+            guard code == 200 else { throw Self.refreshError(code: code, reply: reply) }
+            return try Self.parseTokens(from: reply.params)
+        }
+    }
 
-        _ = try await session.send([
-            "id": UUID().uuidString,
+    /// Sign out on mvServer.
+    ///
+    /// - `allDevices: false` revokes this device's refresh tokens and
+    ///   deletes this device's push registration. mvServer finds "this
+    ///   device" by device id, so the client needs one; without it nothing
+    ///   would be revoked, and this throws before connecting.
+    /// - `allDevices: true` revokes every refresh token the user has, on
+    ///   every device and in every app (Clingy included), deletes all of the
+    ///   user's push registrations, and blocks `accessToken` immediately.
+    ///
+    /// Needs a valid access token (mvServer only accepts `logout` on a
+    /// signed-in socket). If it has expired, refresh first — the error has
+    /// `isAccessTokenExpired`. Forget the stored tokens locally either way.
+    public func logout(accessToken: String, allDevices: Bool = false) async throws {
+        if !allDevices && clientInfo.effectiveDeviceID == nil {
+            throw MvAuthError.underlying(
+                "logout(allDevices: false) needs a device id: mvServer revokes by device, so nothing would be revoked"
+            )
+        }
+        try await withSession { ws in
+            try await self.handshake(ws, sessionID: nil)
+            try await self.tokenLogin(ws, accessToken: accessToken)
+            var body: [String: Any] = [:]
+            if allDevices { body["all"] = true }
+            let reply = try await ws.send(["id": Self.newID(), "logout": body])
+            try Self.requireSuccess(reply)
+        }
+    }
+
+    // MARK: - Exchange helpers
+
+    private func withSession<T>(_ body: (WSSession) async throws -> T) async throws -> T {
+        let ws = WSSession(transport: makeTransport(), timeout: requestTimeout)
+        ws.start()
+        defer { ws.close() }
+        return try await body(ws)
+    }
+
+    private func handshake(_ ws: WSSession, sessionID: String?) async throws {
+        let reply = try await ws.send([
+            "id": Self.newID(),
             "hi": clientInfo.handshakeDict(sessionID: sessionID)
         ])
-
-        let response = try await session.send([
-            "id": UUID().uuidString,
-            "refresh": [
-                "token": refreshToken
-            ]
-        ])
-
-        guard let code = response["code"] as? Int else {
-            throw MvAuthError.malformedResponse("missing code field")
+        guard reply.code == 200 else {
+            throw MvAuthError.handshakeFailed(reason: reply.text ?? "code \(reply.code.map(String.init) ?? "missing")")
         }
-        if code != 200 {
-            // mvServer surfaces token-expired explicitly via `text`.
-            let text = response["text"] as? String
-            if let text, text.lowercased().contains("expired") {
-                throw MvAuthError.refreshTokenExpired
-            }
-            throw MvAuthError.serverError(code: code, text: text)
-        }
-        guard let params = response["params"] as? [String: Any] else {
-            throw MvAuthError.malformedResponse("missing params")
-        }
-        return try parseTokens(from: params)
     }
+
+    private func tokenLogin(_ ws: WSSession, accessToken: String) async throws {
+        let reply = try await ws.send([
+            "id": Self.newID(),
+            "login": ["scheme": "token", "secret": accessToken]
+        ])
+        try Self.requireSuccess(reply)
+    }
+
+    private static func newID() -> String { UUID().uuidString }
 
     // MARK: - Response parsing
 
-    private func parseLoginResponse(_ response: [String: Any]) throws -> LoginResult {
-        guard let code = response["code"] as? Int else {
-            throw MvAuthError.malformedResponse("missing code")
+    static func requireSuccess(_ reply: CtrlReply) throws {
+        guard let code = reply.code else { throw MvAuthError.malformedResponse("missing code") }
+        guard code == 200 else { throw MvAuthError.serverError(code: code, text: reply.text) }
+    }
+
+    /// Map a failed refresh. mvServer puts a machine reason in
+    /// `params.error` (`wire.CtrlErrorWithReason`); only `token_expired`
+    /// has its own case — every other 401 stays `.serverError(401, …)` so
+    /// existing handling keeps working, and `requiresReauth` covers them all.
+    static func refreshError(code: Int, reply: CtrlReply) -> MvAuthError {
+        let reason = reply.params["error"] as? String
+        if reason == "token_expired" { return .refreshTokenExpired }
+        if reason == nil, code == 401, let text = reply.text, text.lowercased().contains("expired") {
+            return .refreshTokenExpired
         }
-        guard code == 200 else {
-            throw MvAuthError.serverError(code: code, text: response["text"] as? String)
-        }
-        guard let params = response["params"] as? [String: Any] else {
-            throw MvAuthError.malformedResponse("missing params on success")
-        }
-        guard let userID = params["user"] as? String else {
+        return .serverError(code: code, text: reply.text)
+    }
+
+    static func parseLoginReply(_ reply: CtrlReply) throws -> LoginResult {
+        try requireSuccess(reply)
+        let params = reply.params
+        guard let userID = params["user"] as? String, !userID.isEmpty else {
             throw MvAuthError.malformedResponse("missing user id")
         }
-
         let tokens = try parseTokens(from: params)
         let profile = UserProfile(
             userID: userID,
@@ -224,17 +274,15 @@ public actor MvAuthClient {
         return LoginResult(tokens: tokens, profile: profile)
     }
 
-    private func parseTokens(from params: [String: Any]) throws -> TokenSet {
-        guard let access = params["token"] as? String else {
+    static func parseTokens(from params: [String: Any]) throws -> TokenSet {
+        guard let access = params["token"] as? String, !access.isEmpty else {
             throw MvAuthError.malformedResponse("missing access token")
         }
-        guard let refresh = params["refreshToken"] as? String else {
+        guard let refresh = params["refreshToken"] as? String, !refresh.isEmpty else {
             throw MvAuthError.malformedResponse("missing refresh token")
         }
-        // Expiries can come as ISO-8601 strings (mvServer's primary format) or
-        // as fractional unix-seconds (less common). We accept either.
-        let accessExpiry = parseExpiry(params["expires"]) ?? parseExpiry(params["accessTokenExpires"])
-        let refreshExpiry = parseExpiry(params["refreshTokenExpires"])
+        let accessExpiry = ExpiryParser.parse(params["expires"]) ?? ExpiryParser.parse(params["accessTokenExpires"])
+        let refreshExpiry = ExpiryParser.parse(params["refreshTokenExpires"])
         guard let accessExpiry, let refreshExpiry else {
             throw MvAuthError.malformedResponse("missing or unparseable expiry timestamps")
         }
@@ -246,17 +294,16 @@ public actor MvAuthClient {
         )
     }
 
-    private func parseExpiry(_ raw: Any?) -> Date? {
-        if let s = raw as? String {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = formatter.date(from: s) { return d }
-            formatter.formatOptions = [.withInternetDateTime]
-            if let d = formatter.date(from: s) { return d }
-            return nil
-        }
-        if let n = raw as? Double { return Date(timeIntervalSince1970: n) }
-        if let n = raw as? Int { return Date(timeIntervalSince1970: TimeInterval(n)) }
-        return nil
+    /// One search hit. mvServer keys users by `id` (`buildUserInfoMap`).
+    static func parseUserSummary(_ dict: [String: Any]) -> UserSummary? {
+        guard let id = (dict["id"] as? String) ?? (dict["user"] as? String), !id.isEmpty else { return nil }
+        return UserSummary(
+            userID: id,
+            handle: dict["handle"] as? String,
+            displayName: dict["displayName"] as? String,
+            firstName: dict["firstName"] as? String,
+            lastName: dict["lastName"] as? String,
+            email: dict["email"] as? String
+        )
     }
 }

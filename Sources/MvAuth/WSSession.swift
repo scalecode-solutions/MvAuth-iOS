@@ -1,150 +1,216 @@
 import Foundation
 
-/// Internal: one-shot WebSocket session used by `MvAuthClient`.
+/// Internal: one mvServer `ctrl` reply, stripped of its envelope.
 ///
-/// Wraps `URLSessionWebSocketTask`, runs a single read loop, and pairs
-/// outgoing messages with their responses by the `id` field that mvServer
-/// echoes back on every `ctrl` reply.
-actor WSSession {
-    private let serverURL: URL
-    private let urlSession: URLSession
+/// mvServer answers every client message with `{"ctrl":{id,code,text,params,ts}}`
+/// (`wire/types_server.go` `MsgServerCtrl`). `params` is `{}` when absent.
+struct CtrlReply: @unchecked Sendable {
+    let id: String
+    let code: Int?
+    let text: String?
+    let params: [String: Any]
+}
+
+/// Internal: one short-lived WebSocket session used by `MvAuthClient`.
+///
+/// Pairs each outgoing message with the `ctrl` reply carrying the same `id`.
+///
+/// Guarantees (each pinned by a test):
+/// - The waiter is registered *before* the frame is sent, so a reply can
+///   never arrive "too early" and be dropped.
+/// - Every `send` finishes with exactly one outcome: the reply, `.timeout`,
+///   a send failure, the socket closing, or the caller's cancellation —
+///   whichever happens first. Nothing waits forever. (mvServer pings every
+///   60 s and URLSession answers automatically, so a silent server would
+///   otherwise keep a stuck request alive indefinitely.)
+/// - Once the socket has failed or been closed, every later `send` fails
+///   immediately with that same error.
+/// - Only `ctrl` frames are matched. Presence pushes, data frames, garbage
+///   and replies to unknown ids are ignored.
+final class WSSession: @unchecked Sendable {
+    private struct Waiter {
+        let continuation: CheckedContinuation<CtrlReply, Error>
+        let timeoutTask: Task<Void, Never>
+    }
+
+    private let transport: WSTransport
     private let timeout: TimeInterval
 
-    private var task: URLSessionWebSocketTask?
-    private var pending: [String: CheckedContinuation<[String: Any], Error>] = [:]
+    private let lock = NSLock()
+    private var pending: [String: Waiter] = [:]
+    private var terminalError: MvAuthError?
     private var readTask: Task<Void, Never>?
-    private var closed = false
+    private var started = false
 
-    init(serverURL: URL, urlSession: URLSession, timeout: TimeInterval) {
-        self.serverURL = serverURL
-        self.urlSession = urlSession
+    init(transport: WSTransport, timeout: TimeInterval) {
+        self.transport = transport
         self.timeout = timeout
     }
 
-    func connect() async throws {
-        let task = urlSession.webSocketTask(with: serverURL)
-        self.task = task
-        task.resume()
-        startReadLoop()
-        // We don't wait for an explicit "open" event — URLSessionWebSocketTask
-        // queues the first send until the upgrade completes. If the upgrade
-        // fails the read loop will surface the error via the next send's
-        // continuation.
-    }
-
-    func close() {
-        guard !closed else { return }
-        closed = true
-        task?.cancel(with: .goingAway, reason: nil)
+    deinit {
         readTask?.cancel()
-        // Fail any pending continuations so callers don't hang.
-        for (_, cont) in pending {
-            cont.resume(throwing: MvAuthError.connectionClosed(code: 1001, reason: "session closed"))
-        }
-        pending.removeAll()
     }
 
-    /// Send a message and await the matching `ctrl` reply (matched by `id`).
-    func send(_ message: [String: Any]) async throws -> [String: Any] {
-        guard let task else { throw MvAuthError.connectionFailed("no socket") }
-        guard let id = message["id"] as? String else {
+    /// Start the connection and the read loop. The first `send` is queued by
+    /// the transport until the upgrade completes; an upgrade failure surfaces
+    /// through the read loop (or the send) as `.connectionFailed`.
+    func start() {
+        lock.lock()
+        guard !started else { lock.unlock(); return }
+        started = true
+        lock.unlock()
+
+        transport.resume()
+        let transport = self.transport
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                let text: String
+                do {
+                    text = try await transport.receive()
+                } catch {
+                    self?.terminate(Self.socketError(error, transport: transport))
+                    return
+                }
+                guard let self else { return }
+                self.handleIncoming(text)
+            }
+        }
+        lock.lock()
+        readTask = task
+        lock.unlock()
+    }
+
+    /// Close the socket and fail anything still waiting. Idempotent.
+    func close() {
+        terminate(.connectionClosed(code: 1001, reason: "session closed"))
+        transport.cancel()
+        lock.lock()
+        let task = readTask
+        readTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    /// Send `message` and wait for the `ctrl` reply with the same `id`.
+    func send(_ message: [String: Any]) async throws -> CtrlReply {
+        guard let id = message["id"] as? String, !id.isEmpty else {
             throw MvAuthError.malformedResponse("outgoing message missing id")
         }
-
-        let bodyData: Data
+        let text: String
         do {
-            bodyData = try JSONSerialization.data(withJSONObject: message)
+            let data = try JSONSerialization.data(withJSONObject: message)
+            text = String(decoding: data, as: UTF8.self)
         } catch {
             throw MvAuthError.underlying(String(describing: error))
         }
-        guard let bodyString = String(data: bodyData, encoding: .utf8) else {
-            throw MvAuthError.malformedResponse("non-utf8 outgoing payload")
-        }
 
-        // Park a continuation under the message id, then send.
-        return try await withThrowingTaskGroup(of: [String: Any].self) { group in
-            // Continuation-based wait for response.
-            group.addTask { [self] in
-                try await withCheckedThrowingContinuation { cont in
-                    Task { await self.parkContinuation(id: id, cont: cont) }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CtrlReply, Error>) in
+                lock.lock()
+                if let terminalError {
+                    lock.unlock()
+                    cont.resume(throwing: terminalError)
+                    return
+                }
+                // Checked under the lock: a cancellation that lands after this
+                // check runs `onCancel`, which blocks on the lock and then
+                // finds the waiter registered below.
+                if Task.isCancelled {
+                    lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if pending[id] != nil {
+                    lock.unlock()
+                    cont.resume(throwing: MvAuthError.malformedResponse("duplicate outgoing message id"))
+                    return
+                }
+                let timeoutTask = Task { [weak self, timeout] in
+                    try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.resolve(id, with: .failure(MvAuthError.timeout))
+                }
+                pending[id] = Waiter(continuation: cont, timeoutTask: timeoutTask)
+                lock.unlock()
+
+                let transport = self.transport
+                Task { [weak self] in
+                    do {
+                        try await transport.send(text)
+                    } catch {
+                        self?.resolve(id, with: .failure(Self.socketError(error, transport: transport)))
+                    }
                 }
             }
-            // Timeout watchdog.
-            group.addTask { [timeout] in
-                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                throw MvAuthError.timeout
-            }
-            // Issue the send (in the same scope, runs concurrently).
-            do {
-                try await task.send(.string(bodyString))
-            } catch {
-                throw MvAuthError.underlying(String(describing: error))
-            }
-
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+        } onCancel: { [weak self] in
+            self?.resolve(id, with: .failure(CancellationError()))
         }
     }
 
     // MARK: - Internals
 
-    private func parkContinuation(id: String, cont: CheckedContinuation<[String: Any], Error>) {
-        if closed {
-            cont.resume(throwing: MvAuthError.connectionClosed(code: 1001, reason: "session closed"))
-            return
-        }
-        pending[id] = cont
+    /// Finish the waiter for `id`, if it is still waiting. Removal under the
+    /// lock is what makes "exactly one outcome" hold: whoever removes the
+    /// waiter resumes it; everyone else finds nothing.
+    private func resolve(_ id: String, with result: Result<CtrlReply, Error>) {
+        lock.lock()
+        let waiter = pending.removeValue(forKey: id)
+        lock.unlock()
+        guard let waiter else { return }
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(with: result)
     }
 
-    private func startReadLoop() {
-        guard let task else { return }
-        readTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    let msg = try await task.receive()
-                    let text: String
-                    switch msg {
-                    case .string(let s): text = s
-                    case .data(let d): text = String(data: d, encoding: .utf8) ?? ""
-                    @unknown default: continue
-                    }
-                    await self?.handleIncoming(text)
-                } catch {
-                    await self?.failAll(error: error)
-                    return
-                }
-            }
+    /// Mark the session dead and fail every waiter with `error`. The first
+    /// terminal error wins and is what later sends see.
+    private func terminate(_ error: MvAuthError) {
+        lock.lock()
+        if terminalError == nil { terminalError = error }
+        let finalError = terminalError ?? error
+        let waiters = pending
+        pending.removeAll()
+        lock.unlock()
+        for waiter in waiters.values {
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: finalError)
         }
     }
 
     private func handleIncoming(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return }
-
-        // mvServer wraps replies under "ctrl" — we strip that for callers,
-        // matching the pattern Clingy's WebSocketManager already uses.
-        let payload: [String: Any]
-        if let ctrl = obj["ctrl"] as? [String: Any] {
-            payload = ctrl
-        } else {
-            payload = obj
-        }
-
-        guard let id = payload["id"] as? String,
-              let cont = pending.removeValue(forKey: id) else {
-            // Unsolicited messages (server-initiated) are ignored — auth
-            // flow doesn't care about them.
-            return
-        }
-        cont.resume(returning: payload)
+        guard let reply = Self.parseCtrl(text) else { return }
+        resolve(reply.id, with: .success(reply))
     }
 
-    private func failAll(error: Error) {
-        for (_, cont) in pending {
-            cont.resume(throwing: MvAuthError.underlying(String(describing: error)))
+    /// Parse a frame into a `CtrlReply`, or nil for anything that is not a
+    /// `ctrl` frame with a string id.
+    static func parseCtrl(_ text: String) -> CtrlReply? {
+        guard let data = text.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let ctrl = obj["ctrl"] as? [String: Any],
+              let id = ctrl["id"] as? String, !id.isEmpty
+        else { return nil }
+        return CtrlReply(
+            id: id,
+            code: intValue(ctrl["code"]),
+            text: ctrl["text"] as? String,
+            params: ctrl["params"] as? [String: Any] ?? [:]
+        )
+    }
+
+    /// JSON integers only — rejects booleans and strings, which `as? Int`
+    /// would otherwise coerce through NSNumber.
+    private static func intValue(_ raw: Any?) -> Int? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        let d = n.doubleValue
+        guard d == d.rounded(), abs(d) < 1e9 else { return nil }
+        return n.intValue
+    }
+
+    private static func socketError(_ error: Error, transport: WSTransport) -> MvAuthError {
+        if let e = error as? MvAuthError { return e }
+        if let info = transport.closeInfo {
+            return .connectionClosed(code: info.code, reason: info.reason)
         }
-        pending.removeAll()
+        return .connectionFailed(String(describing: error))
     }
 }

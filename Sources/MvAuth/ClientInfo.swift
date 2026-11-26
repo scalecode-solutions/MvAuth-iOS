@@ -6,9 +6,26 @@ import UIKit
 
 /// Metadata sent in the `hi` handshake to mvServer.
 ///
-/// mvServer uses these fields for analytics, per-device token tracking, and
-/// session resumption. The values aren't validated server-side, but be honest
-/// — they end up in mvServer's auth event log.
+/// mvServer stores these on the session (`realtime/session.go` `SetClientInfo`)
+/// and writes `ua`/`clientBuild` onto the user's row at login. `ver` is read
+/// but not validated. Be honest — the values end up in mvServer's auth event
+/// log.
+///
+/// ## Device ID scoping
+///
+/// mvServer treats `(user, dev)` as **one device with one session**:
+///
+/// - a password login revokes every refresh token for that user + device,
+/// - a token login keeps only the newest token family for that device,
+/// - a device-scoped `logout` revokes that device's refresh tokens *and*
+///   deletes its push registration.
+///
+/// On iOS, `identifierForVendor` is identical for every app signed by the
+/// same team — Clingy and every Lab app included. Sending it raw makes those
+/// apps revoke each other's sessions. So by default the handshake sends
+/// `"<deviceID>:<appIdentifier>"`, which is stable per app per device and
+/// distinct between apps. Set `scopesDeviceIDToApp = false` only if the app
+/// is meant to share a server-side device identity with another app.
 public struct ClientInfo: Sendable, Equatable {
     public var protocolVersion: String   // mvServer wire-protocol version (currently "0.1.0")
     public var userAgent: String         // e.g. "Clingy/1.4.2 iOS"
@@ -16,7 +33,13 @@ public struct ClientInfo: Sendable, Equatable {
     public var language: String          // BCP-47 like "en"
     public var platform: String          // "ios", "ipados", "macos"
     public var timeZone: String          // IANA tz id, "America/Chicago"
-    public var deviceID: String?         // identifierForVendor on iOS, nil otherwise
+    public var deviceID: String?         // base device id; see "Device ID scoping"
+    /// Suffix used to scope `deviceID` to this app. Defaults to the main
+    /// bundle identifier.
+    public var appIdentifier: String?
+    /// When true (the default), the handshake sends `deviceID` scoped to
+    /// `appIdentifier`. See "Device ID scoping".
+    public var scopesDeviceIDToApp: Bool
 
     public init(
         protocolVersion: String = "0.1.0",
@@ -25,7 +48,9 @@ public struct ClientInfo: Sendable, Equatable {
         language: String,
         platform: String,
         timeZone: String,
-        deviceID: String?
+        deviceID: String?,
+        appIdentifier: String? = Bundle.main.bundleIdentifier,
+        scopesDeviceIDToApp: Bool = true
     ) {
         self.protocolVersion = protocolVersion
         self.userAgent = userAgent
@@ -34,10 +59,27 @@ public struct ClientInfo: Sendable, Equatable {
         self.platform = platform
         self.timeZone = timeZone
         self.deviceID = deviceID
+        self.appIdentifier = appIdentifier
+        self.scopesDeviceIDToApp = scopesDeviceIDToApp
+    }
+
+    /// The device id mvServer will see as `dev`, or nil when there is none.
+    public var effectiveDeviceID: String? {
+        guard let deviceID, !deviceID.isEmpty else { return nil }
+        guard scopesDeviceIDToApp, let app = appIdentifier, !app.isEmpty else { return deviceID }
+        let suffix = ":" + app
+        return deviceID.hasSuffix(suffix) ? deviceID : deviceID + suffix
     }
 
     /// Convenience that pulls reasonable defaults from the running app.
+    ///
+    /// The base device id is `identifierForVendor` on iOS. Where there is
+    /// none (macOS, or iOS before first unlock), a random id is generated
+    /// once and kept in `UserDefaults`, so the app always identifies as the
+    /// same device. Without one, every token login on mvServer would mint a
+    /// new, never-used refresh token.
     /// - Parameter appName: short name used in the user-agent string, e.g. "MinimalDemo"
+    @MainActor
     public static func current(appName: String) -> ClientInfo {
         let bundle = Bundle.main
         let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0"
@@ -46,10 +88,10 @@ public struct ClientInfo: Sendable, Equatable {
         let tz = TimeZone.current.identifier
 
         var platform = "macos"
-        var deviceID: String? = nil
+        var vendorID: String? = nil
         #if canImport(UIKit)
         platform = UIDevice.current.systemName.lowercased()
-        deviceID = UIDevice.current.identifierForVendor?.uuidString
+        vendorID = UIDevice.current.identifierForVendor?.uuidString
         #endif
 
         return ClientInfo(
@@ -58,11 +100,25 @@ public struct ClientInfo: Sendable, Equatable {
             language: language,
             platform: platform,
             timeZone: tz,
-            deviceID: deviceID
+            deviceID: vendorID ?? persistedDeviceID()
         )
     }
 
-    /// Serialized into the dictionary mvServer expects under `hi`.
+    static let persistedDeviceIDKey = "MvAuth.deviceID"
+
+    /// A random device id generated once per app install and kept in
+    /// `defaults`.
+    static func persistedDeviceID(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: persistedDeviceIDKey), !existing.isEmpty {
+            return existing
+        }
+        let fresh = UUID().uuidString
+        defaults.set(fresh, forKey: persistedDeviceIDKey)
+        return fresh
+    }
+
+    /// Serialized into the dictionary mvServer expects under `hi`
+    /// (`wire/types_client.go` `MsgClientHi`).
     func handshakeDict(sessionID: String?) -> [String: Any] {
         var dict: [String: Any] = [
             "ver": protocolVersion,
@@ -72,8 +128,8 @@ public struct ClientInfo: Sendable, Equatable {
             "platform": platform,
             "tz": timeZone
         ]
-        if let deviceID { dict["dev"] = deviceID }
-        if let sessionID { dict["sid"] = sessionID }
+        if let dev = effectiveDeviceID { dict["dev"] = dev }
+        if let sessionID, !sessionID.isEmpty { dict["sid"] = sessionID }
         return dict
     }
 }
