@@ -4,3 +4,7 @@
 DerivedData/
 *.xcodeproj/
 Package.resolved
+
+# Internal review/plan docs — repo is public, keep these local
+AUTH_SPM_PLAN.md
+MVAUTH_REVIEW.md
