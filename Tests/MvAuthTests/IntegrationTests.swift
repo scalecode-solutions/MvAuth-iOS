@@ -167,6 +167,55 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(blocked?.requiresReauth, true)
     }
 
+    // MARK: refreshSession + MvAuthSession
+
+    func testRefreshSessionFieldsMatchTheRealServer() async throws {
+        let me = try await register("mvauthfields")
+        let app = client(info(app: "dev.scalecode.IntegLabA"))
+        let login = try await app.login(username: me.email, password: me.password)
+        let result = try await app.refreshSession(refreshToken: login.tokens.refreshToken)
+        XCTAssertEqual(result.userID, me.userID)
+        XCTAssertEqual(result.isAdmin, false)
+        XCTAssertNotNil(result.emailVerified, "mvServer sends emailVerified on refresh")
+        XCTAssertEqual(result.handle, login.profile.handle)
+        XCTAssertEqual(result.displayName, login.profile.displayName)
+        XCTAssertEqual(result.updating(login.profile).email, me.email, "email survives a refresh")
+    }
+
+    @MainActor
+    func testSessionLifecycleAgainstRealServer() async throws {
+        let me = try await register("mvauthsession")
+        let store = InMemoryTokenStore()
+        let session = MvAuthSession(client: client(info(app: "dev.scalecode.IntegLabA")), store: store)
+
+        try await session.login(username: me.email, password: me.password)
+        let first = try await session.validAccessToken()
+        let firstRefresh = try XCTUnwrap(session.tokens?.refreshToken)
+
+        // A Kit got a 401: two callers report it at once, one rotation happens.
+        async let a = session.validAccessToken(replacing: first)
+        async let b = session.validAccessToken(replacing: first)
+        let (ta, tb) = try await (a, b)
+        XCTAssertEqual(ta, tb)
+        XCTAssertNotEqual(ta, first)
+        XCTAssertNotEqual(session.tokens?.refreshToken, firstRefresh)
+        XCTAssertEqual(try store.load()?.tokens, session.tokens)
+
+        // The rotated pair works for an authenticated call.
+        _ = try await session.client.searchUsers(query: "zzzz-nobody", accessToken: ta)
+
+        // A relaunch restores it.
+        let relaunched = MvAuthSession(client: client(info(app: "dev.scalecode.IntegLabA")), store: store)
+        XCTAssertEqual(relaunched.profile?.userID, me.userID)
+
+        let latestRefresh = try XCTUnwrap(relaunched.tokens?.refreshToken)
+        let confirmed = await relaunched.logout()
+        XCTAssertTrue(confirmed)
+        XCTAssertNil(try store.load())
+        let dead = await expectError { _ = try await self.client(self.info(app: "dev.scalecode.IntegLabA")).refresh(refreshToken: latestRefresh) }
+        XCTAssertEqual(dead?.requiresReauth, true, "server-side logout revoked the session")
+    }
+
     // MARK: Adversarial
 
     func testWrongPasswordAgainstRealServer() async throws {

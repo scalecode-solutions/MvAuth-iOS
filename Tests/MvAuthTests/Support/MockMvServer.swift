@@ -38,6 +38,8 @@ final class MockMvServer: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    /// Serialises message handling, like one database would.
+    private let handlerLock = NSLock()
     private var connections: [ObjectIdentifier: Connection] = [:]
     private var _transports: [FakeTransport] = []
 
@@ -53,6 +55,23 @@ final class MockMvServer: @unchecked Sendable {
     var silentVerbs: Set<String> = []
     /// Lets a test corrupt a successful login/refresh reply.
     var mutateSuccessParams: ((inout [String: Any]) -> Void)?
+    /// Real rotation: a successful refresh issues a new refresh token and
+    /// revokes the spent one (`token_revoked`); issued access tokens become
+    /// valid; logout revokes the user's refresh tokens.
+    var rotatesRefreshTokens = false
+    /// Per-verb delay before the server handles a message, so calls overlap.
+    var replyDelays: [String: TimeInterval] = [:]
+    private var refreshOwners: [String: String] = [:]   // issued refresh token → userID
+    private(set) var logoutCount = 0
+
+    /// Make `token` a valid refresh token for `userID` (rotation mode).
+    func issueRefreshToken(_ token: String, userID: String) {
+        handlerLock.lock(); defer { handlerLock.unlock() }
+        refreshOutcomes[token] = .success(userID: userID)
+        refreshOwners[token] = userID
+    }
+
+    var refreshCount: Int { received.filter { $0.verb == "refresh" }.count }
 
     let accessExpiry = GoTime.sample(86_400)       // 24h, prod's expire_in
     let refreshExpiry = GoTime.sample(2_592_000)   // 30d
@@ -101,6 +120,18 @@ final class MockMvServer: @unchecked Sendable {
     }
 
     private func handle(_ message: [String: Any], on socket: FakeTransport) {
+        handlerLock.lock()
+        let delay = replyDelays[Self.verb(of: message)] ?? 0
+        handlerLock.unlock()
+        guard delay > 0 else { return process(message, on: socket) }
+        let boxed = UncheckedBox(message)
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
+            process(boxed.value, on: socket)
+        }
+    }
+
+    private func process(_ message: [String: Any], on socket: FakeTransport) {
+        handlerLock.lock(); defer { handlerLock.unlock() }
         guard let id = message["id"] as? String else { return }
         let verb = Self.verb(of: message)
         if silentVerbs.contains(verb) { return }
@@ -128,8 +159,19 @@ final class MockMvServer: @unchecked Sendable {
             switch refreshOutcomes[token] ?? .rejected(text: "invalid refresh token", reason: "token_invalid") {
             case .success(let userID):
                 var params = tokenParams(userID: userID, includeRefresh: true)
+                // finishRefreshSuccess: profile fields, never email or names.
+                if let account = accounts.values.first(where: { $0.userID == userID }) {
+                    params["handle"] = account.handle
+                    params["displayName"] = account.displayName
+                    params["isAdmin"] = account.isAdmin
+                }
+                params["emailVerified"] = true
+                params["settings"] = ["appearOffline": false, "showTyping": true]
+                if rotatesRefreshTokens {
+                    refreshOutcomes[token] = .rejected(text: "refresh token revoked", reason: "token_revoked")
+                }
                 mutateSuccessParams?(&params)
-                socket.reply(to: id, code: 200, params: params)
+                socket.reply(to: id, code: 200, params: params.compactMapValues { $0 })
             case .rejected(let text, let reason):
                 socket.reply(to: id, code: 401, text: text, params: ["error": reason])
             case .rateLimited:
@@ -152,6 +194,12 @@ final class MockMvServer: @unchecked Sendable {
         case "logout":
             guard conn.userID != nil else { socket.reply(to: id, code: 401, text: "authentication required"); return }
             let all = (message["logout"] as? [String: Any])?["all"] as? Bool ?? false
+            logoutCount += 1
+            if rotatesRefreshTokens {
+                for (token, owner) in refreshOwners where owner == conn.userID {
+                    refreshOutcomes[token] = .rejected(text: "refresh token revoked", reason: "token_revoked")
+                }
+            }
             socket.reply(to: id, code: 200, params: all ? ["loggedOut": true, "all": true, "sessions": 3] : ["loggedOut": true])
 
         default:
@@ -205,9 +253,15 @@ final class MockMvServer: @unchecked Sendable {
             "jti": UUID().uuidString
         ]
         if includeRefresh {
-            params["refreshToken"] = "refresh-" + UUID().uuidString
+            let refresh = "refresh-" + UUID().uuidString
+            params["refreshToken"] = refresh
             params["refreshTokenExpires"] = GoTime.format(refreshExpiry)
+            if rotatesRefreshTokens {
+                refreshOutcomes[refresh] = .success(userID: userID)
+                refreshOwners[refresh] = userID
+            }
         }
+        if rotatesRefreshTokens, let access = params["token"] as? String { accessTokens[access] = userID }
         return params
     }
 }
@@ -224,4 +278,9 @@ extension ClientInfo {
             appIdentifier: app
         )
     }
+}
+
+private struct UncheckedBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
 }

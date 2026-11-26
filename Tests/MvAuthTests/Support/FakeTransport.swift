@@ -33,10 +33,10 @@ final class FakeTransport: WSTransport, @unchecked Sendable {
 
     func send(_ text: String) async throws {
         let message = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-        lock.lock()
-        _sent.append(message)
-        let handler = self.handler
-        lock.unlock()
+        let handler = lock.withLock {
+            _sent.append(message)
+            return self.handler
+        }
         try handler(message, self)
     }
 
